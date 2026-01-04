@@ -1,0 +1,45 @@
+;
+; Title:	        Write DMA datastream to floppy
+; Description:		
+; Author:	        
+; Created:	        
+; Last Updated:	    
+;
+; Modinfo:
+; 07/12/2025:       
+
+.program fdc_write
+    mov pins, !null
+.wrap_target				; This loop needs to last ~64us
+    out x, 2         	    ; Get 2 bits from DMA via Output Shift Register (OSR) to pins
+lwait:
+    jmp x-- lwait [3]       ;1
+    nop
+    mov pins, null          ;1
+    mov pins, !null         ;1
+.wrap						; Loop back to wrap_target
+
+% c-sdk {
+//
+// Initialise the PIO
+// Parameters:
+// - pio: The PIO to attach this to
+// - sm: The state machine number
+// - offset: The instruction memory offset the program is loaded at
+// - pin_base: The number of the first GPIO pin to use in the PIO
+// - pin_count: The number of consecutive GPIO pins to write to
+// - freq: The frequency of the PIO state machine
+// 
+void fdc_write_initialise_pio(PIO pio, uint sm, uint offset, uint pin_base, uint pin_count, double freq) {
+    for(uint i=pin_base; i<pin_base+pin_count; i++) {
+        pio_gpio_init(pio, i);
+    }
+    pio_sm_set_pins_with_mask(pio, sm, 1u << pin_base, 1u << pin_base);
+    pio_sm_set_consecutive_pindirs(pio, sm, pin_base, pin_count, true);
+    pio_sm_config c = fdc_write_program_get_default_config(offset);
+    sm_config_set_out_pins(&c, pin_base, pin_count);
+    sm_config_set_out_shift(&c, false, true, 8);
+    pio_sm_init(pio, sm, offset, &c);
+    pio->sm[sm].clkdiv = (uint32_t) (freq * (1 << 16));
+}
+%}
