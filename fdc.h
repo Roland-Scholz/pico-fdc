@@ -12,6 +12,13 @@
 #define WRITE 27
 #define WRITEGATE 28
 
+#define SPLICE 0x4e
+#define MFMSYNC 0xa1
+#define GENMFMSYNC 0xf5
+#define GENCRC 0xf7
+#define DAM 0xfb
+#define IDAM 0xfe
+
 #define FDC_RESTORE (0 << 4)
 #define FDC_SEEK (1 << 4)
 #define FDC_STEP_NOUPDATE (2 << 4)

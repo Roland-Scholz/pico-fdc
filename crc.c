@@ -18,7 +18,6 @@
 #include <pico.h>
 #include "crc.h"
 
-
 /*
  * Derive parameters from the standard-specific parameters in crc.h.
  */
@@ -222,7 +221,7 @@ crc crcFast(unsigned char const message[], int nBytes)
 
 } /* crcFast() */
 
-void __not_in_flash_func(updateCRC)(crc *remainder, unsigned char b)
+inline void __not_in_flash_func(updateCRC)(crc *remainder, unsigned char b)
 {
     unsigned char data = REFLECT_DATA(b) ^ (*remainder >> (WIDTH - 8));
     *remainder = crcTable[data] ^ (*remainder << 8);

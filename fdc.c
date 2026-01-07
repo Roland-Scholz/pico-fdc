@@ -16,10 +16,10 @@
 #define CLOCK_PULSE 0
 #define DATA_PULSE 1
 
-#define PULSETICKS 86		 // 344ns @ 250Mhz
-#define SHORTPULSETICKS 500	 // 2uS
-#define MEDIUMPULSETICKS 750 // 3uS
-#define LONGPULSETICKS 1000	 // 4uS
+#define PULSETICKS 172			   // 344*2ns @ 250Mhz
+#define SHORTPULSETICKS (500 - 5)  // 2uS
+#define MEDIUMPULSETICKS (750 - 8) // 3uS
+#define LONGPULSETICKS (1000 - 10) // 4uS
 #define SYSTICKSIZE 0xffffff
 
 #define BUFFERSIZE 16
@@ -28,8 +28,6 @@
 #define GAP_TICKS (22 * 8 * 4 * 125) // GAP 3 after IDAM in uS (HD)
 #define STEPIN 0
 #define STEPOUT 1
-#define DAM 0xfb
-#define IDAM 0xfe
 
 enum encoding
 {
@@ -94,19 +92,23 @@ static int shortpulse_ticks;
 static int mediumpulse_ticks;
 static int longpulse_ticks;
 
-static volatile uint32_t abortFunc;
+static volatile uint8_t abortFunc;
 static alarm_id_t watchdog;
 static uint32_t bufindex;
 static uint8_t byte;
-static uint8_t byte_crc;
 static uint8_t bitcnt;
 static uint8_t bitmask;
 static uint16_t bytecnt;
 static uint32_t divisor;
 static uint32_t elapsed_us;
+static uint32_t write_data_state;
+static uint8_t fdc_sync;
+static uint8_t fdc_crc_1st_byte;
+static uint8_t previous_pulse;
 
-static uint32_t time_ticks;
-static uint32_t time;
+static volatile uint32_t time_ticks;
+static volatile uint32_t time;
+static uint32_t bytes_read;
 
 static PIO pio_0 = pio0;
 static uint offset_0; // PIO 0 SM 0 Program offsets
@@ -197,7 +199,7 @@ int spinup()
 		;
 	time = time_us_32();
 
-	while (gpio_get(INDEX) && !abortFunc) // wait if Index goes low
+	while (gpio_get(INDEX) && !abortFunc) // wait if Index goes high
 		;
 
 	if (abortFunc)
@@ -205,14 +207,14 @@ int spinup()
 
 spinup_loop:
 	time = time_us_32();
-	// Disk is spinning and Index low
+	// Disk is spinning and Index high
 	while (!gpio_get(INDEX)) // wait for Index high
 		;
 	while (true)
 	{
 		elapsed_us = time_us_32() - time;
 
-		if (!gpio_get(INDEX) && !abortFunc) // index low again
+		if (!gpio_get(INDEX) && !abortFunc) // index high again
 		{
 			if (elapsed_us < 210000)
 			{
@@ -319,7 +321,7 @@ static inline uint8_t __not_in_flash_func(pulse)()
 	while (!gpio_get(READ))
 		; // wait for READ going high
 	while (gpio_get(READ) && !abortFunc)
-		; // wait for READ going low again
+		; // wait for READ going high again
 
 	time_ticks = systick_hw->cvr;
 	time = (time - time_ticks) & SYSTICKSIZE;
@@ -411,8 +413,8 @@ static inline void __not_in_flash_func(call_read_cb)()
 		status_reg.fdc_status2.lost_data = true;
 	data_reg = byte;
 	status_reg.fdc_status2.data_request = true;
-	if (fdc_read_cb)
-		fdc_read_cb(1);
+
+	fdc_read_cb(1);
 }
 
 static inline void __not_in_flash_func(shiftandstore)(uint8_t bit)
@@ -465,7 +467,7 @@ static int __not_in_flash_func(read_mark_fm)(int bytes)
 	enableWatchdog();
 
 read_mark_fm_start:
-	// read 40 L pulses (actually 6x 00 byte) and allow for further 'L's
+	// read 40 L pulses (actually 6x 00 byte) and alhigh for further 'L's
 	for (lp = 0; lp < 40 && !abortFunc;)
 	{
 		if (pulse() == 'L')
@@ -670,8 +672,8 @@ read_id_retry:
 	{
 		if (command_reg == FDC_READADDRESS)
 		{
-			if (fdc_read_cb)
-				fdc_read_cb(0);
+
+			fdc_read_cb(0);
 
 			sector_reg = buffer[1];
 			for (i = 1; i < 7; i++)
@@ -706,8 +708,7 @@ static void __not_in_flash_func(read_sector)()
 
 	// read_sector_retry:
 
-	if (fdc_read_cb)
-		fdc_read_cb(0);
+	fdc_read_cb(0);
 
 	read_id();
 
@@ -754,18 +755,22 @@ read_sector_ex:
 	return;
 }
 
-void __not_in_flash_func(generate_pulse)(uint32_t ticks)
+static inline void __not_in_flash_func(generate_pulse)(uint32_t ticks)
 {
-	while (((time - time_ticks) & SYSTICKSIZE) < ticks)
+	do
+	{
 		time_ticks = systick_hw->cvr;
+	} while (((time - time_ticks) & SYSTICKSIZE) < ticks);
+
 	time = time_ticks;
+
 	gpio_put(WRITE, 0);
 	while (((time - systick_hw->cvr) & SYSTICKSIZE) < PULSETICKS)
 		;
 	gpio_put(WRITE, 1);
 }
 
-void __not_in_flash_func(encode_byte_fm)(uint8_t b)
+static inline void __not_in_flash_func(encode_byte_fm)(uint8_t b)
 {
 	int mask;
 
@@ -781,12 +786,18 @@ void __not_in_flash_func(encode_byte_fm)(uint8_t b)
 	}
 }
 
-void __not_in_flash_func(encode_id_fm)(int id)
+static inline void __not_in_flash_func(encode_id_fm)(int id)
 {
+	//
+	// ... 0x00 				0xfe/c7	IDAM			0xfb/0xc7 DAM
+	//     cdcdcdcd cdcdcdcd	cdcdcdcd cdcdcdcd  c	cdcdcdcd cdcdcdcd	c
+	//     10101010 10101010	11110101 01111110  1	11110101 01101111	1
+	//		 L L L  L L L L		LSSS L L  LSSSSS   L	LSSS L L  LS LSSS   S
+	// values for IDAM
 	int tick1 = shortpulse_ticks;
 	int tick2 = longpulse_ticks;
 
-	if (id = DAM)
+	if (id == DAM)
 	{
 		tick1 = longpulse_ticks;
 		tick2 = shortpulse_ticks;
@@ -806,7 +817,7 @@ void __not_in_flash_func(encode_id_fm)(int id)
 	generate_pulse(tick2);
 }
 
-void __not_in_flash_func(wait_ticks)(int ticks)
+static void __not_in_flash_func(wait_ticks)(int ticks)
 {
 	while (true)
 	{
@@ -817,7 +828,7 @@ void __not_in_flash_func(wait_ticks)(int ticks)
 	time = time_ticks;
 }
 
-void __not_in_flash_func(write_sector_fm)()
+static void __not_in_flash_func(write_sector_fm)()
 {
 	int i;
 	uint8_t b;
@@ -831,7 +842,7 @@ void __not_in_flash_func(write_sector_fm)()
 	for (i = 0; i < fdc_seclen; i++)
 	{
 		b = data_reg;
-		if (fdc_write_cb && i < fdc_seclen - 1)
+		if (i < fdc_seclen - 1)
 			fdc_write_cb(1);
 		encode_byte_fm(b);
 		updateCRC(&fdc_crc, b);
@@ -844,65 +855,137 @@ void __not_in_flash_func(write_sector_fm)()
 	// printf("crc: %04X crc_hi: %02X crc_lo: %02X\n", fdc_crc, fdc_crc >> 8, fdc_crc & 0xff);
 }
 
-void __not_in_flash_func(encode_sync_mfm)()
+static void __not_in_flash_func(write_callback_dummy)(uint8_t i)
 {
-	// SMLMLMS LMLMS LMLM
-	generate_pulse(shortpulse_ticks);
-	generate_pulse(mediumpulse_ticks);
-	generate_pulse(longpulse_ticks);
-	generate_pulse(mediumpulse_ticks);
-	generate_pulse(longpulse_ticks);
-	generate_pulse(mediumpulse_ticks);
-	generate_pulse(shortpulse_ticks);
+	static uint8_t b;
 
-	generate_pulse(longpulse_ticks);
-	generate_pulse(mediumpulse_ticks);
-	generate_pulse(longpulse_ticks);
-	generate_pulse(mediumpulse_ticks);
-	generate_pulse(shortpulse_ticks);
-
-	generate_pulse(longpulse_ticks);
-	generate_pulse(mediumpulse_ticks);
-	generate_pulse(longpulse_ticks);
-	generate_pulse(mediumpulse_ticks);
+	if (i == 0)
+		b = 0;
+	else
+	{
+		fdc_set_data(b);
+		b++;
+	}
 }
 
-uint8_t __not_in_flash_func(get_next_bit)()
+static void __not_in_flash_func(read_callback_dummy)(uint8_t i)
+{
+	fdc_get_data();
+}
+
+static inline void __not_in_flash_func(get_write_data_fm)()
+{
+	switch (write_data_state)
+	{
+	case 20:
+		byte = fdc_get_data();
+		fdc_write_cb(1);
+
+		if (byte == GENCRC)
+		{
+			encode_byte_fm(fdc_crc >> 8);
+			write_data_state++;
+		}
+		else
+		{
+			if (byte == IDAM || byte == DAM)
+			{
+				fdc_crc = INITIAL_REMAINDER;
+				encode_id_fm(byte);
+			}
+			else
+				encode_byte_fm(byte);
+
+			updateCRC(&fdc_crc, byte);
+			// printf("%02X ", byte);
+		}
+		break;
+	case 21:
+		encode_byte_fm(fdc_crc);
+		// printf("%02X \n", fdc_crc & 0xff);
+		write_data_state = 20;
+		break;
+	default:
+		break;
+	}
+}
+
+static inline void __not_in_flash_func(get_write_data_mfm)()
+{
+	switch (write_data_state)
+	{
+	case 0 ... 11:
+		byte = 0x00;
+		write_data_state++;
+		break;
+	case 12 ... 14:
+		byte = MFMSYNC;
+		fdc_sync = true;
+		write_data_state++;
+		break;
+	case 15:
+		fdc_sync = false;
+		byte = DAM;
+		write_data_state++;
+		bytecnt = 0;
+		updateCRC(&fdc_crc, byte);
+		break;
+	case 16:
+		byte = fdc_get_data();
+		bytecnt++;
+		if (bytecnt < fdc_seclen)
+			fdc_write_cb(1);
+		if (bytecnt <= fdc_seclen)
+			updateCRC(&fdc_crc, byte);
+		else
+		{
+			byte = fdc_crc >> 8;
+			write_data_state++;
+		}
+		break;
+	case 17:
+		byte = fdc_crc;
+		write_data_state++;
+		break;
+	case 18:
+		byte = 0xff;
+		write_data_state++;
+		break;
+	case 20:
+		fdc_sync = true;
+		byte = fdc_get_data();
+		fdc_write_cb(1);
+		if (byte == GENMFMSYNC)
+		{
+			byte = MFMSYNC;
+		}
+		else if (byte == GENCRC)
+		{
+			byte = fdc_crc >> 8;
+			fdc_sync = false;
+			write_data_state++;
+		}
+		else
+			updateCRC(&fdc_crc, byte);
+		break;
+	case 21:
+		byte = fdc_crc;
+		write_data_state = 20;
+		break;
+	default:
+		break;
+	}
+}
+
+static inline uint8_t __not_in_flash_func(get_next_bit)()
 {
 	uint8_t bit;
 
 	if (!bitmask)
 	{
 		bitmask = 128;
-		if (bytecnt == 0)
-		{
-			byte = DAM;
-			if (fdc_write_cb)
-			{
-				fdc_write_cb(0);
-				fdc_write_cb(1);
-			}
-		}
-		else if (bytecnt < fdc_seclen + 1)
-		{
-			byte = data_reg;
-			if (fdc_write_cb && bytecnt < fdc_seclen)
-				fdc_write_cb(1);
-		}
-		else if (bytecnt == fdc_seclen + 1)
-		{
-			byte = fdc_crc >> 8;
-			byte_crc = fdc_crc;
-		}
-		else if (bytecnt == fdc_seclen + 2)
-		{
-			byte = byte_crc;
-		}
-		else
-			byte = 0xff;
-
-		updateCRC(&fdc_crc, byte);
-		bytecnt++;
+		get_write_data_mfm();
+		bytes_read++;
 	}
 
 	bit = byte & bitmask;
@@ -910,69 +993,73 @@ uint8_t __not_in_flash_func(get_next_bit)()
 	return bit;
 }
 
-void __not_in_flash_func(write_sector_mfm)()
+static void __not_in_flash_func(encode_mfm)()
 {
-	int i;
-	uint8_t bit;
-	uint8_t previous_pulse;
+	// printf("bytecnt: %d\n", bytecnt);
 	uint32_t ticks;
+	uint8_t bit;
 
-	time = systick_hw->cvr;
-	for (i = 0; i < 96; i++)
-		generate_pulse(shortpulse_ticks);
-
-	encode_sync_mfm();
-	fdc_crc = 0xCDB4;
-
-	// bitwise loop, pulse = data
-	previous_pulse = DATA_PULSE;
-
-	for (bytecnt = bitmask = 0; bytecnt < fdc_seclen + 4;)
+	bit = get_next_bit();
+	// clock state
+	if (previous_pulse == CLOCK_PULSE)
 	{
-		// printf("bytecnt: %d\n", bytecnt);
-
-		bit = get_next_bit();
-		// clock state
-		if (previous_pulse == CLOCK_PULSE)
+		if (bit)
 		{
+			ticks = mediumpulse_ticks;
+			previous_pulse = DATA_PULSE;
+		}
+		else
+		{
+			if (fdc_sync && byte == MFMSYNC && bitmask == 2)
+			{
+				bitmask >>= 1;
+				ticks = longpulse_ticks;
+				fdc_crc = 0xCDB4;
+			}
+			else
+				ticks = shortpulse_ticks;
+		}
+	}
+	else
+	{
+		if (!bit)
+		{
+			bit = get_next_bit();
 			if (bit)
 			{
-				ticks = mediumpulse_ticks;
-				previous_pulse = DATA_PULSE;
+				ticks = longpulse_ticks;
 			}
 			else
 			{
-				ticks = shortpulse_ticks;
+				ticks = mediumpulse_ticks;
+				previous_pulse = CLOCK_PULSE;
 			}
 		}
 		else
 		{
-			if (!bit)
-			{
-				bit = get_next_bit();
-				if (bit)
-				{
-					ticks = longpulse_ticks;
-				}
-				else
-				{
-					ticks = mediumpulse_ticks;
-					previous_pulse = CLOCK_PULSE;
-				}
-			}
-			else
-			{
-				ticks = shortpulse_ticks;
-			}
+			ticks = shortpulse_ticks;
 		}
-		generate_pulse(ticks);
 	}
+	generate_pulse(ticks);
 }
 
-void __not_in_flash_func(write_sector)()
+static void __not_in_flash_func(write_sector_mfm)()
 {
 	int i;
 
+	previous_pulse = DATA_PULSE;
+	write_data_state = 0;
+	bitmask = 0;
+	time = systick_hw->cvr;
+
+	while (write_data_state < 19)
+	{
+		encode_mfm();
+	}
+}
+
+static void __not_in_flash_func(write_sector)()
+{
 	if (!gpio_get(WRITEPPROTECT))
 	{
 		status_reg.fdc_status2.write_protect = true;
@@ -982,16 +1069,8 @@ void __not_in_flash_func(write_sector)()
 	if (!spinup())
 		return;
 
-	irq_set_enabled(USBCTRL_IRQ, false);
-
-	bitcnt = 0;
-	bufindex = 0;
-
-	if (fdc_write_cb)
-	{
-		fdc_write_cb(0); // init callback
-		fdc_write_cb(1); // get first sector data byte
-	}
+	fdc_write_cb(0); // init callback
+	fdc_write_cb(1); // get first sector data byte
 
 	read_id();
 
@@ -1015,8 +1094,6 @@ void __not_in_flash_func(write_sector)()
 		wait_ticks(shortpulse_ticks);
 		gpio_put(WRITEGATE, 1);
 	}
-
-	irq_set_enabled(USBCTRL_IRQ, true);
 }
 
 void read_address()
@@ -1029,6 +1106,60 @@ void read_address()
 	read_id();
 }
 
+void __not_in_flash_func(write_track)()
+{
+	int bytes_per_track;
+
+	if (!gpio_get(WRITEPPROTECT))
+	{
+		status_reg.fdc_status2.write_protect = true;
+		return;
+	}
+
+	if (!spinup())
+		return;
+
+	bytes_per_track = 12500; // high-density mfm
+	if (!fdc_highdensity)
+	{
+		bytes_per_track >>= 1;
+	}
+	if (fdc_encoding == FM)
+	{
+		bytes_per_track >>= 1;
+	}
+
+	// printf("formatting %d bytes, enc: %d, density: %d\n", bytes_per_track, fdc_encoding, fdc_highdensity);
+
+	fdc_write_cb(0); // init callback
+	fdc_write_cb(1); // get first sector data byte
+
+	bytes_read = 0;
+	previous_pulse = DATA_PULSE;
+	write_data_state = 20;
+	bitmask = 0;
+
+	while (gpio_get(INDEX))
+		;
+	while (!gpio_get(INDEX))
+		;
+
+	gpio_put(WRITEGATE, 0);
+
+	while (bytes_read < bytes_per_track)
+	{
+		if (fdc_encoding == MFM)
+			encode_mfm();
+		else
+		{
+			get_write_data_fm();
+			bytes_read++;
+		}
+	}
+
+	gpio_put(WRITEGATE, 1);
+	sleep_ms(1);
+}
 /*****************************************
 	fdc functions
 *****************************************/
@@ -1094,14 +1225,14 @@ void fdc_init()
 	status_reg.fdc_status = 0;
 	fdc_spinned_up = false;
 
-	fdc_read_cb = NULL;
-	fdc_write_cb = NULL;
+	fdc_read_cb = read_callback_dummy;
+	fdc_write_cb = write_callback_dummy;
 
 	// dummy call
 	fdc_seclen = 128;
 	write_sector_fm();
-	write_sector_mfm();
-	// fdc_set_command(FDC_READADDRESS);
+	// write_sector_mfm();
+	//  fdc_set_command(FDC_READADDRESS);
 
 	gpio_set_dir(WRITEGATE, GPIO_OUT);
 }
@@ -1192,6 +1323,7 @@ void fdc_set_command(uint8_t command)
 	case FDC_FORCEINTR:
 		break;
 	case FDC_WRITETRACK:
+		write_track();
 		break;
 	default:
 	}
@@ -1255,43 +1387,41 @@ void fdc_set_write_callback(fdc_callback cb)
 	fdc_write_cb = cb;
 }
 
-void fdc_test()
+void __not_in_flash_func(fdc_test)()
 {
-	/*
-	spinup();
-	sleep_ms(500);
-	read_pulses();
-	motor_off();
-	return;
-	*/
-	/*
-		fdc_crc = INITIAL_REMAINDER;
-		updateCRC(&fdc_crc, DAM);
-		printf("crc: %04X \n", fdc_crc);
+	uint8_t buf[50000];
+	int bytes_per_track;
 
-		fdc_write_cb(0);
-		for (uint32_t i = 0; i < 128; i++)
-		{
-			fdc_write_cb(1);
-			updateCRC(&fdc_crc, data_reg);
-			printf("crc: %04X %02X\n", fdc_crc, data_reg);
-		}
-	*/
+	printf("shortpulse: %d\n", shortpulse);
+	printf("longpulse:  %d\n", mediumpulse);
+	printf("shortpulse_ticks:  %d\n", shortpulse_ticks);
+	printf("longpulse_ticks:  %d\n", longpulse_ticks);
 
-	printf("read_sector      at %08X\n", read_sector);
-	printf("write_sector_fm  at %08X\n", write_sector_fm);
-	printf("encode_byte_fm   at %08X\n", encode_byte_fm);
-	printf("generate_pulse   at %08X\n", generate_pulse);
-	printf("update_crc       at %08X\n", updateCRC);
-	printf("write_sector     at %08X\n", write_sector);
-	printf("write_sector_mfm at %08X\n", write_sector_mfm);
-	printf("get_next_bit     at %08X\n", get_next_bit);
-	;
+	if (!spinup())
+		return;
 
-	sector_reg = 18;
-	fdc_encoding = MFM;
 	irq_set_enabled(USBCTRL_IRQ, false);
-	print_enabled_interrupts();
-	write_sector_mfm();
+	/*
+	sleep_ms(500);
+
+	gpio_put(WRITEGATE, 0);
+	sleep_ms(800);
+	for (int i = 0; i < 10000; i++)
+	{
+		generate_pulse(mediumpulse_ticks);
+	}
+	gpio_put(WRITEGATE, 1);
+	*/
+
+	for (int i = 0; i < sizeof(buf); i++)
+	{
+		buf[i] = pulse();
+	}
+
 	irq_set_enabled(USBCTRL_IRQ, true);
+
+	for (int i = 0; i < sizeof(buf); i++)
+	{
+		printf("%c", buf[i]);
+	}
 }
