@@ -48,7 +48,7 @@ add_executable( pico-fdc
                 fdc.c
                 misc.c)
 
-pico_generate_pio_header(pico-fdc ${CMAKE_CURRENT_LIST_DIR}/fdc_write.pio)
+#pico_generate_pio_header(pico-fdc ${CMAKE_CURRENT_LIST_DIR}/fdc_write.pio)
 
 #target_compile_options(pico-fdc PRIVATE -save-temps=obj -g)
 

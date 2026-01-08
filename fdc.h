@@ -12,12 +12,15 @@
 #define WRITE 27
 #define WRITEGATE 28
 
-#define SPLICE 0x4e
+#define SPLICE_MFM (0x4e)
+#define SPLICE_FM 0xff
 #define MFMSYNC 0xa1
 #define GENMFMSYNC 0xf5
 #define GENCRC 0xf7
 #define DAM 0xfb
 #define IDAM 0xfe
+
+#define MAXTRACK 12500
 
 #define FDC_RESTORE (0 << 4)
 #define FDC_SEEK (1 << 4)
@@ -38,6 +41,18 @@
 
 typedef void (*fdc_callback)(uint8_t func);
 
+enum encoding
+{
+	FM,
+	MFM
+};
+
+enum speed
+{
+	KHZ250,
+	KHZ500
+};
+
 void fdc_init();
 
 uint8_t fdc_get_track();
@@ -55,8 +70,8 @@ void fdc_set_side(uint8_t side);
 uint8_t fdc_get_command();
 void fdc_set_command(uint8_t command);
 
-uint8_t fdc_get_density();
-void fdc_set_density(uint8_t density);
+uint8_t fdc_get_speed();
+void fdc_set_speed(uint8_t density);
 
 uint8_t fdc_get_encoding();
 void fdc_set_encoding(uint8_t mfm);

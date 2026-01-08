@@ -29,12 +29,6 @@
 #define STEPIN 0
 #define STEPOUT 1
 
-enum encoding
-{
-	FM,
-	MFM
-};
-
 typedef union
 {
 	uint8_t fdc_status;
@@ -160,9 +154,9 @@ static void enableWatchdog()
 	return;
 }
 
-static void set_density(int dens)
+static void set_speed(int speed)
 {
-	fdc_highdensity = dens;
+	fdc_highdensity = speed;
 
 	shortpulse = SHORT_TICKS;
 	mediumpulse = MEDIUM_TICKS;
@@ -174,7 +168,6 @@ static void set_density(int dens)
 
 	if (!fdc_highdensity)
 	{
-
 		shortpulse <<= 1;
 		mediumpulse <<= 1;
 
@@ -184,6 +177,7 @@ static void set_density(int dens)
 		longpulse_ticks <<= 1;
 	}
 }
+
 int spinup()
 {
 	motor_on();
@@ -1218,7 +1212,7 @@ void fdc_init()
 	crcInit();
 
 	fdc_encoding = FM;
-	set_density(false);
+	set_speed(false);
 
 	sector_reg = 0;
 	track_reg = 0;
@@ -1333,14 +1327,14 @@ void fdc_set_command(uint8_t command)
 	status_reg.fdc_status1.busy = false;
 };
 
-uint8_t fdc_get_density()
+uint8_t fdc_get_speed()
 {
 	return fdc_highdensity;
 };
 
-void fdc_set_density(uint8_t speed)
+void fdc_set_speed(uint8_t speed)
 {
-	set_density(speed);
+	set_speed(speed);
 };
 
 uint8_t fdc_get_encoding()

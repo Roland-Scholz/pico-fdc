@@ -29,15 +29,23 @@ typedef struct
 
 typedef struct
 {
+    char *name;
+    uint8_t speed;
+    uint8_t encoding;
+    uint8_t sides;
+    uint8_t tracks;
+    uint8_t sectors;
+    uint16_t seclen;
+    uint8_t splice;
     fblock_t gap1;
     fblock_t sector;
     fblock_t gap3;
+    uint8_t *skew;
 } format_t;
 
-fblock_t fmgap1 = {1, {{40, 0xff}}};
-fblock_t fmsec128 = {11, {{3, 0x00}, {3, 0x00}, {1, IDAM}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, GENCRC}, {11, 0xff}, {6, 0x00}, {1, DAM}}};
-fblock_t fmgap3 = {2, {{1, GENCRC}, {10, 0xff}}};
-format_t fm128;
+static fblock_t fmgap1 = {1, {{40, SPLICE_FM}}};
+static fblock_t fmsec = {11, {{3, 0x00}, {3, 0x00}, {1, IDAM}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, GENCRC}, {11, 0xff}, {6, 0x00}, {1, DAM}}};
+static fblock_t fmgap3 = {2, {{1, GENCRC}, {10, 0xff}}};
 
 // 32 bytes
 //  18 *
@@ -45,40 +53,76 @@ format_t fm128;
 // 		256 bytes user data
 // 		26 bytes
 // 32 + (60+256+26) * 18 = 6188 bytes = 49.504 bits
-fblock_t mfmgap1 = {1, {{60, SPLICE}}};
-fblock_t mfmsec256 = {12, {{12, 0x00}, {3, GENMFMSYNC}, {1, IDAM}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, GENCRC}, {22, SPLICE}, {12, 0x00}, {3, GENMFMSYNC}, {1, DAM}}};
-fblock_t mfmgap3 = {2, {{1, GENCRC}, {24, SPLICE}}};
-format_t mfm256;
+static fblock_t mfmgap1 = {1, {{60, SPLICE_MFM}}};
+static fblock_t mfmsec = {12, {{12, 0x00}, {3, GENMFMSYNC}, {1, IDAM}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, 0x00}, {1, GENCRC}, {22, SPLICE_MFM}, {12, 0x00}, {3, GENMFMSYNC}, {1, DAM}}};
+static fblock_t mfmgap3 = {2, {{1, GENCRC}, {24, SPLICE_MFM}}};
 
-uint8_t skewdd[] = {1, 7, 13, 6, 12, 18, 5, 11, 17, 4, 10, 16, 3, 9, 15, 2, 8, 14};
-uint8_t skewsd[] = {18, 16, 14, 12, 10, 8, 6, 4, 2, 17, 15, 13, 11, 9, 7, 5, 3, 1};
-uint8_t skewneutral[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36};
+static uint8_t skewdd[] = {1, 7, 13, 6, 12, 18, 5, 11, 17, 4, 10, 16, 3, 9, 15, 2, 8, 14};
+static uint8_t skewsd[] = {18, 16, 14, 12, 10, 8, 6, 4, 2, 17, 15, 13, 11, 9, 7, 5, 3, 1};
+static uint8_t skewneutral[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36};
 
 static uint32_t trkidx;
 static uint32_t bufidx;
 static uint32_t tread;
+static uint8_t track_data[MAXTRACK];
+static format_t fmt_fm_1_40_18_128;
+static format_t fmt_mfm_1_80_18_256;
+static format_t fmt_mfm_2_80_18_256;
+static format_t fmt_mfm_2_80_18_512;
 
-uint8_t buffer[1024];
+#define MAXFORMATS 4
+static format_t formats[MAXFORMATS];
+
+static void __not_in_flash_func(read_callback)(uint8_t func)
+{
+    switch (func)
+    {
+    case 0:
+        bufidx = 0;
+        break;
+    case 1:
+        track_data[bufidx] = fdc_get_data();
+        bufidx++;
+        break;
+    default:
+    }
+}
+
+static void __not_in_flash_func(write_callback)(uint8_t func)
+{
+    switch (func)
+    {
+    case 0:
+        tread = 0;
+        break;
+    case 1:
+        fdc_set_data(track_data[tread]);
+        tread++;
+        if (tread >= MAXTRACK)
+            tread = 0;
+        break;
+    default:
+    }
+}
+
 /*
 SD FM 50.000 bitcells = 3125 bytes
-    40 splice (0xff)
+    40 SPLICE_MFM (0xff)
 
 */
 
 /*
 DD MFM: 50.000 bitcells = 6250 bytes
-     32 splice Gap1
+     32 SPLICE_MFM Gap1
 
-     86 sync+splice
+     86 sync+SPLICE_MFM
     256 data
     --------
     342 * 18 secs = 6156 bytes, 94 bytes spare
 
 */
 
-uint8_t track_data[16 * 1024];
-
-void expand_item(fitem_t *item)
+static void expand_item(fitem_t *item)
 {
     int i;
     for (i = 0; i < item->num; i++)
@@ -88,7 +132,7 @@ void expand_item(fitem_t *item)
     }
 }
 
-void expand_block(fblock_t *block)
+static void expand_block(fblock_t *block)
 {
     int i;
     for (i = 0; i < block->num; i++)
@@ -97,30 +141,33 @@ void expand_block(fblock_t *block)
     }
 }
 
-void prepare_track(format_t *format, uint32_t numsecs, uint32_t trackno, uint32_t side, uint32_t seclen, char *skew)
+static void prepare_track(format_t *format, uint8_t side, uint8_t track)
 {
     int i;
     int sec;
-    trkidx = 0;
+
+    // fill track datat wih splice bytes
+    memset(track_data, format->splice, MAXTRACK);
 
     // generate GAP1
+    trkidx = 0;
     expand_block(&format->gap1);
 
     // generate sectors
     // IDAM + DAM
     // user data
     // CRC + gap3
-    for (sec = 0; sec < numsecs; sec++)
+    for (sec = 0; sec < format->sectors; sec++)
     {
         // set track, side sector, length
-        format->sector.item[TRACKINDEX + 0].value = trackno;
+        format->sector.item[TRACKINDEX + 0].value = track;
         format->sector.item[TRACKINDEX + 1].value = side;
-        format->sector.item[TRACKINDEX + 2].value = skew[sec];
-        format->sector.item[TRACKINDEX + 3].value = seclen >> 8;
+        format->sector.item[TRACKINDEX + 2].value = format->skew[sec];
+        format->sector.item[TRACKINDEX + 3].value = format->seclen >> 8;
 
         expand_block(&format->sector);
 
-        for (i = 0; i < seclen; i++, trkidx++)
+        for (i = 0; i < format->seclen; i++, trkidx++)
         {
             track_data[trkidx] = 0xff;
         }
@@ -128,56 +175,102 @@ void prepare_track(format_t *format, uint32_t numsecs, uint32_t trackno, uint32_
         expand_block(&format->gap3);
     }
 
-    printf("track: %d, tracklen: %d \n", trackno, trkidx);
+    printf("track: %d, tracklen: %d \n", track, trkidx);
 }
 
-uint8_t track_data[16 * 1024];
-
-void __not_in_flash_func(read_callback)(uint8_t func)
+static void format_disk(format_t *format)
 {
-    switch (func)
+    uint8_t side;
+    uint8_t track;
+
+    fdc_set_command(FDC_RESTORE);
+
+    printf("formatting: %s\n", format->name);
+
+    fdc_set_speed(format->speed);
+    fdc_set_encoding(format->encoding);
+
+    for (side = 0; side < format->sides; side++)
     {
-    case 0:
-        bufidx = 0;
-        break;
-    case 1:
-        buffer[bufidx] = fdc_get_data();
-        bufidx++;
-        break;
-    default:
+        for (track = 0; track < format->tracks; track++)
+        {
+            fdc_set_track(track);
+            fdc_set_command(FDC_SEEK);
+            sleep_ms(30);
+            prepare_track(format, side, track);
+            fdc_set_command(FDC_WRITETRACK);
+            printf("fdc_status: %02X\n", fdc_get_status());
+            sleep_ms(1);
+        }
     }
 }
 
-void __not_in_flash_func(write_callback)(uint8_t func)
+static void prepare_formats()
 {
-    switch (func)
-    {
-    case 0:
-        tread = 0;
-        break;
-    case 1:
-        // printf("%d ", i);
-        fdc_set_data(track_data[tread]);
-        tread++;
-        break;
-    default:
-    }
+    fmt_fm_1_40_18_128.name = "fmt_fm_1_40_18_128";
+    fmt_fm_1_40_18_128.speed = KHZ250;
+    fmt_fm_1_40_18_128.encoding = FM;
+    fmt_fm_1_40_18_128.sides = 1;
+    fmt_fm_1_40_18_128.tracks = 40;
+    fmt_fm_1_40_18_128.sectors = 18;
+    fmt_fm_1_40_18_128.seclen = 128;
+    fmt_fm_1_40_18_128.splice = SPLICE_FM;
+    fmt_fm_1_40_18_128.gap1 = fmgap1;
+    fmt_fm_1_40_18_128.sector = fmsec;
+    fmt_fm_1_40_18_128.gap3 = fmgap3;
+    fmt_fm_1_40_18_128.skew = skewsd;
+
+    fmt_mfm_1_80_18_256.name = "fmt_mfm_1_80_18_256";
+    fmt_mfm_1_80_18_256.speed = KHZ250;
+    fmt_mfm_1_80_18_256.encoding = MFM;
+    fmt_mfm_1_80_18_256.sides = 1;
+    fmt_mfm_1_80_18_256.tracks = 80;
+    fmt_mfm_1_80_18_256.sectors = 18;
+    fmt_mfm_1_80_18_256.seclen = 256;
+    fmt_mfm_1_80_18_256.splice = SPLICE_MFM;
+    fmt_mfm_1_80_18_256.gap1 = mfmgap1;
+    fmt_mfm_1_80_18_256.sector = mfmsec;
+    fmt_mfm_1_80_18_256.gap3 = mfmgap3;
+    fmt_mfm_1_80_18_256.skew = skewdd;
+
+    fmt_mfm_2_80_18_256.name = "fmt_mfm_2_80_18_256";
+    fmt_mfm_2_80_18_256 = fmt_mfm_1_80_18_256;
+    fmt_mfm_2_80_18_256.sides = 2;
+
+    fmt_mfm_2_80_18_512.name = "fmt_mfm_2_80_18_512";
+    fmt_mfm_2_80_18_512 = fmt_mfm_2_80_18_256;
+    fmt_mfm_2_80_18_512.speed = KHZ500;
+    fmt_mfm_2_80_18_512.seclen = 512;
+    fmt_mfm_2_80_18_512.skew = skewneutral;
+
+    formats[0] = fmt_fm_1_40_18_128;
+    formats[1] = fmt_mfm_1_80_18_256;
+    formats[2] = fmt_mfm_2_80_18_256;
+    formats[3] = fmt_mfm_2_80_18_512;
 }
 
-void format_disk(format_t *fmt, uint8_t *skew, uint8_t tracks, uint8_t secs, uint32_t size)
+static void do_format()
 {
-    uint32_t i;
 
-    // fdc_set_command(FDC_RESTORE))
+    int i;
+    uint8_t c;
 
-    for (i = 0; i < tracks; i++)
+    printf("available formats:\n");
+
+    for (i = 0; i < MAXFORMATS; i++)
     {
-        fdc_set_track(i);
-        fdc_set_command(FDC_SEEK);
-        sleep_ms(30);
-        prepare_track(fmt, secs, i, 0, size, skew);
-        fdc_set_command(FDC_WRITETRACK);
-        sleep_ms(30);
+        printf("%02d: %s\n", i, formats[i]);
+    }
+
+    while (true)
+    {
+        c = getchar();
+        c -= '0';
+        if (c < MAXFORMATS)
+        {
+            format_disk(&formats[c]);
+            break;
+        }
     }
 }
 
@@ -185,59 +278,27 @@ int main()
 {
     int c;
 
-    // uart_init(UART_ID, BAUD_RATE);
-
-    // GPIO Pins für UART konfigurieren
-    // gpio_set_function(UART_TX_PIN, GPIO_FUNC_UART);
-    // gpio_set_function(UART_RX_PIN, GPIO_FUNC_UART);
-
-    // Optional: UART Format setzen (8N1 ist Standard)
-    // uart_set_format(UART_ID, 8, 1, UART_PARITY_NONE);
-
-    // Optional: FIFO aktivieren
-    // uart_set_fifo_enabled(UART_ID, true);
-
-    // JETZT stdio auf diesem UART initialisieren
-    // stdio_uart_init_full(UART_ID, BAUD_RATE, UART_TX_PIN, UART_RX_PIN);
-
     stdio_init_all();
 
     fdc_init();
     fdc_set_read_callback(read_callback);
     fdc_set_write_callback(write_callback);
 
-    // fdc_set_command(FDC_RESTORE);
-
-    fm128.gap1 = fmgap1;
-    fm128.sector = fmsec128;
-    fm128.gap3 = fmgap3;
-
-    mfm256.gap1 = mfmgap1;
-    mfm256.sector = mfmsec256;
-    mfm256.gap3 = mfmgap3;
-
-    // prepare_track(&fm128, 18, 0, 0, 128, skewsd);
+    prepare_formats();
 
     while (true)
     {
-        /*
-        for (int i = 0; i < sizeof(track_data); i++)
-        {
-            printf("%02X ", track_data[i]);
-        }*/
-
         printf("\n\n");
         printf("=====================================\n");
         printf("  Pico FDC Tool\n");
         printf("  ---------------------------------\n");
-        printf("  High-Density: %d \n", fdc_get_density());
-        printf("  MFM:   %d\n", fdc_get_encoding());
-        printf("  Track: %d\n", fdc_get_track());
+        printf("  High-Density: %d \n", fdc_get_speed());
+        printf("  MFM:          %d\n", fdc_get_encoding());
+        printf("  Track:        %d\n", fdc_get_track());
         printf("  main           at %08X\n", main);
         printf("  read_callback  at %08X\n", read_callback);
         printf("  write_callback at %08X\n", write_callback);
-        printf("  Pico clock: %d\n", clock_get_hz(clk_sys));
-        // print_enabled_interrupts();
+        printf("  Pico clock:   %d\n", clock_get_hz(clk_sys));
         printf("=====================================\n");
         printf("a - call fdc_test()\n");
         printf("d - toggle Decode (FM / MFM) \n");
@@ -249,64 +310,56 @@ int main()
         printf("w - write Sector \n");
         printf("z - seek track Zero \n");
 
-        // c = uart_getc(UART_ID);
         c = getchar();
         switch (c)
         {
         case 'a':
-            prepare_track(&fm128, 18, 0, 0, 128, skewsd);
+            prepare_track(&fmt_fm_1_40_18_128, 0, 0);
             fdc_test();
             break;
         case 'd':
             fdc_set_encoding(fdc_get_encoding() ^ 0x01);
             break;
         case 'f':
-            memset(track_data, 0xff, sizeof(track_data));
-            format_disk(&fm128, skewsd, 40, 18, 128);
-            // format_disk(&mfm256, skewneutral, 01, 18, 256);
-            printf("fdc_status: %02X\n", fdc_get_status());
+            do_format();
             break;
         case 'i':
-            memset(buffer, 0, 512);
+            memset(track_data, 0, 512);
             fdc_set_command(FDC_READADDRESS);
             printf("fdc_status: %02X\n", fdc_get_status());
-            dump(buffer, bufidx, 0x00);
+            dump(track_data, bufidx, 0x00);
             break;
         case 'r':
             printf("read - please enter sector:");
-            scanf("%s", buffer);
-            printf("%s\n", buffer);
-            c = atoi(buffer);
+            scanf("%s", track_data);
+            printf("%s\n", track_data);
+            c = atoi(track_data);
 
-            memset(buffer, 0, 512);
+            memset(track_data, 0, 512);
 
             fdc_set_sector(c);
             fdc_set_command(FDC_READSECTOR_SINGLE);
-
             printf("fdc_status: %02X\n", fdc_get_status());
 
-            // dump(buffer, bufidx, 0xff);
-            dump(buffer, bufidx, 0x00);
-
-            // deselect_drive();
+            dump(track_data, bufidx, 0x00);
             break;
         case 's':
-            fdc_set_density(fdc_get_density() ^ 0x01);
+            fdc_set_speed(fdc_get_speed() ^ 0x01);
             break;
         case 't':
             printf("Please enter Track:");
-            scanf("%s", buffer);
-            printf("%s\n", buffer);
-            c = atoi(buffer);
+            scanf("%s", track_data);
+            printf("%s\n", track_data);
+            c = atoi(track_data);
 
             fdc_set_track(c);
             fdc_set_command(FDC_SEEK);
             break;
         case 'w':
             printf("write - please enter sector:");
-            scanf("%s", buffer);
-            printf("%s\n", buffer);
-            c = atoi(buffer);
+            scanf("%s", track_data);
+            printf("%s\n", track_data);
+            c = atoi(track_data);
 
             fdc_set_sector(c);
             fdc_set_command(FDC_WRITESECTOR_SINGLE);
